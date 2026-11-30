@@ -6,8 +6,8 @@
  * 개인정보: 담아 둔 공유 내용은 이 기기 브라우저의 Cache 에만 잠깐 있고,
  *           앱이 읽은 즉시 지웁니다. 바깥으로 보내지 않습니다.
  */
-const CACHE = 'drop-shell-v18';
-const SHARE_CACHE = 'drop-share-v2';
+const CACHE = 'mydrop-shell-v1';
+const SHARE_CACHE = 'mydrop-share-v1';
 const SHELL = [
   './',
   './index.html',
@@ -25,8 +25,8 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      /* 내(drop-) 캐시만 지웁니다. 같은 사이트의 다른 앱(포털 portal-shell-… 등) 캐시는 남겨 둡니다. */
-      .then((keys) => Promise.all(keys.filter((k) => k.indexOf('drop-') === 0 && k !== CACHE && k !== SHARE_CACHE).map((k) => caches.delete(k))))
+      /* 이 앱(mydrop-)의 캐시만 지웁니다. 같은 사이트의 다른 앱(포털 portal-shell-…, 포털 안 전송함 drop-… 등) 캐시는 남겨 둡니다. */
+      .then((keys) => Promise.all(keys.filter((k) => k.indexOf('mydrop-') === 0 && k !== CACHE && k !== SHARE_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
