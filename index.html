@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#3b5bfd" />
 <meta name="color-scheme" content="light dark" />
 <title>내 전송함</title>
-<meta name="drop-version" content="1.4.4" />
+<meta name="drop-version" content="1.4.5" />
 <!-- 한글 글꼴: 스위트 SUITE Medium (포털과 같은 글씨) -->
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
 <link rel="preload" as="font" type="font/woff2" crossorigin
@@ -130,15 +130,24 @@
   .it-body{margin:7px 0 0;font-size:15px;word-break:break-word;white-space:pre-wrap}
   .it-body.txt{cursor:pointer}
   .it-body.txt:active{opacity:.6}
+  /* 선택 모드 — 글의 일부만 길게 눌러 골라 복사 (모바일) */
+  .it.selecting{border-color:color-mix(in srgb,var(--line) 60%,var(--acc))}
+  .it.selecting .it-body.txt{cursor:text;-webkit-user-select:text;user-select:text;-webkit-touch-callout:default;
+    background:color-mix(in srgb,var(--soft) 55%,transparent);border-radius:8px;padding:6px 8px;
+    outline:1px dashed color-mix(in srgb,var(--acc) 45%,transparent)}
+  .it.selecting .it-body.txt:active{opacity:1}
   .file{display:flex;align-items:center;gap:10px;margin-top:8px;border:1px solid var(--line);border-radius:12px;padding:9px 10px;background:var(--soft)}
   .file .ic{font-size:22px;line-height:1}
   .file .meta{flex:1;min-width:0}
   .file .nm{font-size:13.5px;font-weight:750;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .file .sz{font-size:11.5px;color:var(--mut);font-weight:650}
-  .it-acts{display:flex;gap:6px;margin-top:9px}
-  .it-acts .btn{height:34px;font-size:12.5px;border-radius:10px;padding:0 11px}
-  .it-acts .sp{flex:1}
+  .it-acts{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
+  .it-acts .btn{height:34px;font-size:12.5px;border-radius:10px;padding:0 11px;flex:0 1 auto;min-width:0}
+  .it-acts .sp{flex:1 1 auto;min-width:0}
   .it-acts .del{color:var(--danger)}
+  .it.selecting .it-acts .btn{padding:0 9px;font-size:12px}
+  .it-acts .btn.active{border-color:color-mix(in srgb,var(--acc) 55%,transparent);background:var(--soft);
+    color:var(--acc);font-weight:850}
   .empty{text-align:center;color:var(--mut);font-size:13.5px;padding:26px 10px;line-height:1.6}
 
   /* 연결 화면 */
@@ -249,6 +258,7 @@
   /* ---------------------------------------------------------------- 상태 */
   var state = {
     url: '', rt: '', demo: false, items: [], sheetItems: [], rtMap: {}, deletedIds: {}, busy: 0, auto: true,
+    selecting: {},        /* 카드별 「선택하여 복사」 모드 — 켜 두면 누를 때 전체 복사가 되지 않습니다 */
     files: [],            /* 보내기 전에 모아 둔 파일 */
     blobCache: {},        /* fileId → objectURL */
     maxBytes: 12 * 1024 * 1024,
@@ -778,7 +788,9 @@
     }
     navigator.clipboard.readText().then(function (t) {
       if (!t) { toast('클립보드가 비어 있어요.'); return; }
-      $('#txt').value = t;
+      /* 이미 적어 둔 글이 있으면 덮어쓰지 않고 아래에 붙입니다. */
+      var cur = String($('#txt').value || '');
+      $('#txt').value = cur.trim() ? cur.replace(/\s+$/, '') + '\n' + t : t;
       $('#txt').focus();
       sendText();
     }).catch(function () {
@@ -822,7 +834,8 @@
       return;
     }
     state.items.forEach(function (it) {
-      var card = el('div', 'it');
+      var isSel = !!state.selecting[it.id];
+      var card = el('div', 'it' + (isSel ? ' selecting' : ''));
       var top = el('div', 'it-top');
       top.appendChild(el('span', 'pill', esc(it.from || '웹')));
       top.appendChild(el('span', '', esc(kindLabel(it))));
@@ -849,7 +862,14 @@
       } else {
         var body = el('div', 'it-body txt', esc(it.text));
         if (it.kind === 'link') body.style.color = 'var(--acc)';
-        body.onclick = function () { copy(it); };
+        body.title = isSel ? '원하는 부분을 길게 눌러 선택한 뒤 「선택 부분」을 누르세요' : '누르면 전체 복사';
+        body.onclick = function () {
+          /* 선택 모드에서는 누르기가 전체 복사로 번지지 않게 합니다. */
+          if (state.selecting[it.id] || card.classList.contains('selecting')) return;
+          var s = window.getSelection ? String(window.getSelection()) : '';
+          if (s && s.trim()) return;
+          copy(it);
+        };
         card.appendChild(body);
       }
 
@@ -865,6 +885,44 @@
         var cp = el('button', 'btn', '📋 복사');
         cp.onclick = function () { copy(it); };
         acts.appendChild(cp);
+        var selCopy = null;
+        var sel = el('button', 'btn' + (isSel ? ' active' : ''), isSel ? '✓ 선택 중' : '✂️ 선택하여 복사');
+        sel.title = '글의 일부분만 길게 눌러 골라 복사합니다';
+        sel.onclick = function (e) {
+          if (e && e.stopPropagation) e.stopPropagation();
+          var on = !state.selecting[it.id];
+          if (on) state.selecting[it.id] = true;
+          else delete state.selecting[it.id];
+          card.classList.toggle('selecting', on);
+          sel.classList.toggle('active', on);
+          sel.textContent = on ? '✓ 선택 중' : '✂️ 선택하여 복사';
+          body.title = on ? '원하는 부분을 길게 눌러 선택한 뒤 「선택 부분」을 누르세요' : '누르면 전체 복사';
+          if (on) {
+            if (!selCopy) {
+              selCopy = el('button', 'btn', '📋 선택 부분');
+              selCopy.title = '길게 눌러 고른 부분만 복사합니다';
+              selCopy.onclick = function (e2) {
+                if (e2 && e2.stopPropagation) e2.stopPropagation();
+                copySelection(it);
+              };
+              acts.insertBefore(selCopy, sel.nextSibling);
+            }
+          } else {
+            if (selCopy && selCopy.parentNode) selCopy.parentNode.removeChild(selCopy);
+            selCopy = null;
+            clearSelection();
+          }
+        };
+        acts.appendChild(sel);
+        if (isSel) {
+          selCopy = el('button', 'btn', '📋 선택 부분');
+          selCopy.title = '길게 눌러 고른 부분만 복사합니다';
+          selCopy.onclick = function (e2) {
+            if (e2 && e2.stopPropagation) e2.stopPropagation();
+            copySelection(it);
+          };
+          acts.appendChild(selCopy);
+        }
       }
       acts.appendChild(el('span', 'sp'));
       var del = el('button', 'btn del', '🗑');
@@ -892,6 +950,23 @@
     }).catch(function () {
       toast('복사하지 못했어요. 길게 눌러 복사해 주세요.', { err: true });
     });
+  }
+
+  /** 선택 모드에서 길게 눌러 고른 부분만 복사합니다(모바일). */
+  function copySelection(it) {
+    var s = window.getSelection ? String(window.getSelection()).trim() : '';
+    if (!s) { toast('복사할 부분을 먼저 길게 눌러 선택해 주세요.'); return; }
+    copyText(s).then(function () {
+      toast('✅ 선택한 부분을 복사했어요');
+    }).catch(function () {
+      toast('복사하지 못했어요. 길게 눌러 나오는 「복사」를 눌러 주세요.', { err: true });
+    });
+  }
+
+  function clearSelection() {
+    try {
+      if (window.getSelection) window.getSelection().removeAllRanges();
+    } catch (e) {}
   }
 
   function copyText(t) {
