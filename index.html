@@ -1217,26 +1217,31 @@
   function deleteTargets(it) {
     var ids = [], rt = [];
     var id = String((it && it.id) || '');
-    var at = atMs(it);
-    var sig = dropSig(it);
-    function sameThing(x) {
-      if (!x || !x.id) return false;
-      var xid = String(x.id);
-      if (xid === id) return true;
-      if (it.cid && xid === String(it.cid)) return true;
-      return !!sig && dropSig(x) === sig && Math.abs(atMs(x) - at) < 20000;
-    }
     (state.sheetItems || []).forEach(function (x) {
-      if (sameThing(x) && ids.indexOf(String(x.id)) < 0) ids.push(String(x.id));
+      if (sameDrop(it, x) && ids.indexOf(String(x.id)) < 0) ids.push(String(x.id));
     });
     Object.keys(state.rtMap || {}).forEach(function (k) {
       var v = state.rtMap[k];
-      if (sameThing(v)) rt.push({ key: k, id: String(v.id) });
+      if (sameDrop(it, v)) rt.push({ key: k, id: String(v.id) });
     });
+    /* 보낼 때 받은 전송 id(cid) — 시트에는 이 값을 id 로 저장합니다. */
+    if (it && it.cid && ids.indexOf(String(it.cid)) < 0) ids.push(String(it.cid));
     /* 목록이 아직 비어 있거나(기기 캐시만 있는 경우) 짝을 못 찾았을 때 — 카드 자신의 id 로 시도합니다. */
     if (!ids.length && id && !/^rt_/.test(id)) ids.push(id);
     if (!rt.length && it && it._fbKey) rt.push({ key: it._fbKey, id: id });
-    return { ids: ids, rt: rt };
+    return { ids: ids, rt: rt, src: it };
+  }
+
+  /** 두 항목이 같은 전송인가 — 같은 id · 같은 cid · 같은 지문(dropSig) 20초 이내.
+   *  화면에서 하나로 묶어 보여 주는 기준(mergeItems)과 같은 규칙입니다. */
+  function sameDrop(a, b) {
+    if (!a || !b || !a.id || !b.id) return false;
+    var aid = String(a.id), bid = String(b.id);
+    if (aid === bid) return true;
+    if (a.cid && (bid === String(a.cid) || (b.cid && String(b.cid) === String(a.cid)))) return true;
+    if (b.cid && aid === String(b.cid)) return true;
+    var sig = dropSig(a);
+    return !!sig && sig === dropSig(b) && Math.abs(atMs(a) - atMs(b)) < 20000;
   }
 
   /* 지우기 요청은 한 건씩 차례로 보냅니다 — 연타로 여러 건을 지울 때 Apps Script 의 잠금(LockService)
@@ -1293,13 +1298,52 @@
       });
     });
     (job.ids || []).forEach(function (id) {
+      chain = chain.then(function () { return deleteSheetId(id, fails); });
+    });
+    /* 화면에 있던 실시간(rt_) 항목은 시트에 같은 글이 한 번 더 저장돼 있을 수 있는데,
+       그 id(전송 cid)를 아직 모를 수 있습니다. 그때는 목록을 새로 받아 같은 글을 찾아 지웁니다. */
+    if (!(job.ids || []).length && job.src) {
       chain = chain.then(function () {
-        return deleteDropOnServer(id).then(function () { delete delPending[id]; markGone(id); }, function (err) {
-          fails.push({ id: id, err: err });
+        return resolveSheetIds(job).then(function (found) {
+          found.forEach(function (id) { delPending[id] = 1; markDeleted(id); });
+          return found.reduce(function (p, id) {
+            return p.then(function () { return deleteSheetId(id, fails); });
+          }, Promise.resolve());
         });
       });
-    });
+    }
     return chain.then(function () { return fails; }).catch(function () { return fails; });
+  }
+
+  /** 시트에서 한 건 지우고, 실패는 모아 둡니다 */
+  function deleteSheetId(id, fails) {
+    return deleteDropOnServer(id).then(function () {
+      delete delPending[id];
+      markGone(id);
+    }, function (err) {
+      fails.push({ id: id, err: err });
+    });
+  }
+
+  /** 서버 목록을 새로 받아 「같은 글」의 시트 id 를 찾습니다(못 찾으면 1.2초 뒤 한 번 더). */
+  function resolveSheetIds(job, tries) {
+    tries = tries || 0;
+    var src = job.src;
+    if (!src) return Promise.resolve([]);
+    return jsonp({ action: 'listDrops', d: JSON.stringify({ limit: 200 }) }, 15000).then(function (d) {
+      if (!d || d.ok === false) return [];
+      var items = d.items || [];
+      applySheetList(d);
+      var found = [];
+      items.forEach(function (x) {
+        if (sameDrop(src, x) && found.indexOf(String(x.id)) < 0) found.push(String(x.id));
+      });
+      if (!found.length && tries < 1) {
+        /* 방금 보낸 글은 시트에 막 들어갔을 수 있습니다 — 잠깐 뒤 한 번 더 */
+        return new Promise(function (r) { setTimeout(r, 1200); }).then(function () { return resolveSheetIds(job, tries + 1); });
+      }
+      return found;
+    }).catch(function () { return []; });
   }
 
   /** 시트에서 한 건 지웁니다 — JSONP(GET) 먼저, 막히면 POST 로 한 번 더.
@@ -1394,16 +1438,18 @@
     }
     if (!state.url) { toast('먼저 연결해 주세요.', { err: true }); return Promise.resolve(); }
     if (state.rt) {
+      var cid = newCid();
       var rtItem = {
         id: 'rt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
         at: new Date().toISOString(),
         from: '폰',
         kind: 'text',
-        text: text
+        text: text,
+        cid: cid          /* 시트에 저장될 때의 id — 나중에 이 카드를 지울 때 함께 지웁니다 */
       };
       $('#txt').value = '';
       setBusy(true);
-      post({ action: 'addDrop', kind: 'text', text: text, from: '폰' }, 40000).catch(function () {});
+      post({ action: 'addDrop', cid: cid, kind: 'text', text: text, from: '폰' }, 40000).then(applySheetList).catch(function () {});
       return rtPush(rtItem).then(function (res) {
         if (res && res.name) {
           state.rtMap[res.name] = rtItem;
@@ -1664,14 +1710,16 @@
     $('#txt').value = '';
     if (!state.url) { $('#txt').value = text; toast('연결하면 바로 보낼 수 있어요.'); return Promise.resolve(); }
     if (state.rt) {
+      var cid = newCid();
       var rtItem = {
         id: 'rt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
         at: new Date().toISOString(),
         from: '공유',
         kind: 'text',
-        text: text
+        text: text,
+        cid: cid
       };
-      post({ action: 'addDrop', kind: 'text', text: text, from: '공유' }, 40000).catch(function () {});
+      post({ action: 'addDrop', cid: cid, kind: 'text', text: text, from: '공유' }, 40000).then(applySheetList).catch(function () {});
       return rtPush(rtItem).then(function (res) {
         if (res && res.name) {
           state.rtMap[res.name] = rtItem;
