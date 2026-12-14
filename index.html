@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#3b5bfd" />
 <meta name="color-scheme" content="light dark" />
 <title>내 전송함</title>
-<meta name="drop-version" content="1.4.6" />
+<meta name="drop-version" content="1.4.7" />
 <!-- 한글 글꼴: 스위트 SUITE Medium (포털과 같은 글씨) -->
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
 <link rel="preload" as="font" type="font/woff2" crossorigin
@@ -263,7 +263,7 @@
   'use strict';
 
   /* ---------------------------------------------------------------- 기기 저장 */
-  var LS = { conn: 'drop.conn.v1', seen: 'drop.seen.v1', auto: 'drop.auto.v1', cache: 'drop.cache.v1', tip: 'drop.tip.v1', rt: 'drop.rt.v1' };
+  var LS = { conn: 'drop.conn.v1', seen: 'drop.seen.v1', auto: 'drop.auto.v1', cache: 'drop.cache.v1', tip: 'drop.tip.v1', rt: 'drop.rt.v1', del: 'drop.del.v1' };
   function lsGet(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
   function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 
@@ -279,6 +279,56 @@
     background: false,
     pendingPaint: false   /* 고르는 중이라 미뤄 둔 목록 그리기 — 고르기가 끝나면 그립니다 */
   };
+
+  /* ---------------------------------------------------------------- 삭제 기록(되살아남 방지) */
+  /* 지운 항목의 id 를 이 기기에 남겨 둡니다. 서버 목록이 늦게 도착하거나(4초 폴링·실시간·새로고침·
+     다른 탭), 시트 삭제 응답이 늦어도 지운 카드가 다시 나타나지 않게 합니다.
+       값 = 지운 시각(ms)      → 24시간 동안 되살아나지 않게 막습니다.
+       값 = -(확인 시각)      → 서버에서 실제로 사라진 것을 확인한 id — 10분 뒤 기록을 지웁니다. */
+  var DEL_TTL = 24 * 60 * 60 * 1000;
+  var DEL_CONFIRMED_TTL = 10 * 60 * 1000;
+
+  function loadTombstones() {
+    var raw = lsGet(LS.del);
+    if (raw) {
+      try {
+        var o = JSON.parse(raw);
+        if (o && typeof o === 'object') {
+          Object.keys(o).forEach(function (k) {
+            var v = Number(o[k]) || 0;
+            if (v) state.deletedIds[k] = v;
+          });
+        }
+      } catch (e) {}
+    }
+    pruneTombstones();
+  }
+  function saveTombstones() { try { lsSet(LS.del, JSON.stringify(state.deletedIds)); } catch (e) {} }
+  function pruneTombstones() {
+    var now = Date.now(), changed = false;
+    Object.keys(state.deletedIds).forEach(function (k) {
+      var v = Number(state.deletedIds[k]) || 0;
+      var old = v < 0 ? (now + v > DEL_CONFIRMED_TTL) : (now - v > DEL_TTL);
+      if (!v || old) { delete state.deletedIds[k]; changed = true; }
+    });
+    if (changed) saveTombstones();
+  }
+  /** 지운 id 남기기 — 지금부터 24시간 되살아나지 않게 */
+  function markDeleted(id) {
+    if (!id) return;
+    var k = String(id);
+    if (state.deletedIds[k] && state.deletedIds[k] < 0) return;   /* 이미 서버에서 확인된 id 는 그대로 */
+    state.deletedIds[k] = Date.now();
+    saveTombstones();
+  }
+  /** 서버에서 실제로 사라진 것을 확인한 id — 10분만 남기고 정리합니다 */
+  function markGone(id) {
+    if (!id) return;
+    var k = String(id);
+    if (!state.deletedIds[k]) return;
+    state.deletedIds[k] = -Date.now();
+    saveTombstones();
+  }
 
   var $ = function (s) { return document.querySelector(s); };
   function esc(s) {
@@ -576,10 +626,13 @@
     }).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; });
   }
 
+  /** 실시간(Firebase)에서 한 건 지웁니다 — 성공 여부를 돌려줍니다 */
   function rtDelete(fbKey) {
     var b = rtBase();
-    if (!b || !fbKey) return Promise.resolve();
-    return fetch(b + '/drops/' + encodeURIComponent(fbKey) + '.json', { method: 'DELETE' }).catch(function () {});
+    if (!b || !fbKey) return Promise.resolve(true);
+    return fetch(b + '/drops/' + encodeURIComponent(fbKey) + '.json', { method: 'DELETE' })
+      .then(function (r) { return !!(r && r.ok); })
+      .catch(function () { return false; });
   }
 
   function rtConnect() {
@@ -627,6 +680,7 @@
   function load(opts) {
     opts = opts || {};
     if (!state.url || state.demo) return Promise.resolve();
+    pruneTombstones();
     return jsonp({ action: 'listDrops', d: JSON.stringify({ limit: 60 }) }).then(function (d) {
       if (!d || d.ok === false) throw new Error((d && d.error) || '목록을 불러오지 못했습니다.');
       state.sheetItems = d.items || [];
@@ -1154,6 +1208,143 @@
     document.body.appendChild(ovl);
   }
 
+  /* ---------------------------------------------------------------- 지우기 */
+  /* 지울 때 함께 지워야 하는 것들
+     · 화면의 카드는 실시간(rt_) 항목일 수 있고, 같은 글이 시트에 한 번 더 저장돼 있을 수 있습니다
+       (mergeItems 가 20초 안의 같은 글을 하나로 보여 줍니다).
+     · 반대로 시트 항목을 지울 때 실시간에 같은 글이 남아 있으면 그것도 같이 지워야 합니다.
+     그래서 같은 id · 같은 지문(dropSig) 20초 이내 · 같은 cid 를 한 묶음으로 모아 함께 지웁니다. */
+  function deleteTargets(it) {
+    var ids = [], rt = [];
+    var id = String((it && it.id) || '');
+    var at = atMs(it);
+    var sig = dropSig(it);
+    function sameThing(x) {
+      if (!x || !x.id) return false;
+      var xid = String(x.id);
+      if (xid === id) return true;
+      if (it.cid && xid === String(it.cid)) return true;
+      return !!sig && dropSig(x) === sig && Math.abs(atMs(x) - at) < 20000;
+    }
+    (state.sheetItems || []).forEach(function (x) {
+      if (sameThing(x) && ids.indexOf(String(x.id)) < 0) ids.push(String(x.id));
+    });
+    Object.keys(state.rtMap || {}).forEach(function (k) {
+      var v = state.rtMap[k];
+      if (sameThing(v)) rt.push({ key: k, id: String(v.id) });
+    });
+    /* 목록이 아직 비어 있거나(기기 캐시만 있는 경우) 짝을 못 찾았을 때 — 카드 자신의 id 로 시도합니다. */
+    if (!ids.length && id && !/^rt_/.test(id)) ids.push(id);
+    if (!rt.length && it && it._fbKey) rt.push({ key: it._fbKey, id: id });
+    return { ids: ids, rt: rt };
+  }
+
+  /* 지우기 요청은 한 건씩 차례로 보냅니다 — 연타로 여러 건을 지울 때 Apps Script 의 잠금(LockService)
+     충돌로 일부가 조용히 실패하는 것을 막습니다. 결과는 응답의 affected.removed 로 확인합니다. */
+  var delQueue = [], delRunning = false;
+  /* 아직 시트에서 지워졌다는 확인을 못 받은 id — 화면을 떠나는 순간 sendBeacon 으로 한 번 더 보냅니다.
+     (지우자마자 창을 닫거나 새로고침하면 진행 중이던 요청이 끊길 수 있어서) */
+  var delPending = {};
+
+  function flushDeleteBeacons() {
+    var ids = Object.keys(delPending);
+    if (!ids.length || !state.url || state.demo || !navigator.sendBeacon) return;
+    ids.forEach(function (id) {
+      try {
+        var blob = new Blob([JSON.stringify({ action: 'deleteDrop', id: id })], { type: 'text/plain;charset=utf-8' });
+        navigator.sendBeacon(state.url, blob);
+      } catch (e) {}
+    });
+  }
+
+  function queueDelete(job) {
+    delQueue.push(job);
+    pumpDelete();
+  }
+
+  function pumpDelete() {
+    if (delRunning) return;
+    var job = delQueue.shift();
+    if (!job) return;
+    delRunning = true;
+    runDelete(job).then(function (fails) {
+      if (fails && fails.length) {
+        toast('지우지 못한 항목이 있어요. 잠시 뒤 다시 시도해 주세요.', {
+          err: true,
+          action: { label: '다시 시도', fn: function () { queueDelete(job); } }
+        });
+        resyncSheet();
+      }
+    }).catch(function () {}).then(function () {
+      delRunning = false;
+      if (delQueue.length) setTimeout(pumpDelete, 0);
+    });
+  }
+
+  function runDelete(job) {
+    var fails = [];
+    var chain = Promise.resolve();
+    (job.rt || []).forEach(function (x) {
+      chain = chain.then(function () {
+        return rtDelete(x.key).then(function (ok) {
+          if (ok) markGone(x.id);
+          else fails.push({ rt: x.key });
+        });
+      });
+    });
+    (job.ids || []).forEach(function (id) {
+      chain = chain.then(function () {
+        return deleteDropOnServer(id).then(function () { delete delPending[id]; markGone(id); }, function (err) {
+          fails.push({ id: id, err: err });
+        });
+      });
+    });
+    return chain.then(function () { return fails; }).catch(function () { return fails; });
+  }
+
+  /** 시트에서 한 건 지웁니다 — JSONP(GET) 먼저, 막히면 POST 로 한 번 더.
+   *  JSONP 는 서버가 돌려준 목록(affected.removed)까지 보여 주므로 실제로 지워졌는지 확인할 수 있습니다. */
+  function deleteDropOnServer(id) {
+    return jsonp({ action: 'deleteDrop', d: JSON.stringify({ id: id, limit: 60 }) }, 20000)
+      .then(function (d) {
+        if (!d || d.ok === false) throw new Error((d && d.error) || '지우지 못했습니다.');
+        applySheetList(d);
+        return true;
+      })
+      .catch(function (first) {
+        /* JSONP 가 막힌 환경(스크립트 차단·확장 프로그램)은 숨은 폼 POST 로 한 번 더 시도합니다.
+           POST 는 응답을 읽을 수 없으므로 목록을 다시 불러 정말 사라졌는지 확인합니다. */
+        return post({ action: 'deleteDrop', id: id }, 30000)
+          .then(function () { return verifyGone(id); })
+          .catch(function () { throw first; });
+      });
+  }
+
+  /** 서버 목록 응답을 화면 상태에 반영합니다 */
+  function applySheetList(d) {
+    if (d && d.items) {
+      state.sheetItems = d.items;
+      mergeItems();
+      paint();
+      try { lsSet(LS.cache, JSON.stringify({ at: Date.now(), items: state.items })); } catch (e) {}
+    }
+  }
+
+  /** POST 로 보낸 뒤 — 목록을 다시 받아 정말 사라졌는지 확인합니다. */
+  function verifyGone(id) {
+    return jsonp({ action: 'listDrops', d: JSON.stringify({ limit: 200 }) }, 15000).then(function (d) {
+      if (!d || d.ok === false) throw new Error((d && d.error) || '목록을 확인하지 못했습니다.');
+      var items = d.items || [];
+      applySheetList(d);
+      var still = items.some(function (x) { return x && String(x.id) === String(id); });
+      /* 목록은 200건까지만 보여 주므로, 목록에 없으면 지워진 것으로 봅니다. */
+      if (still) throw new Error('시트에 아직 남아 있습니다.');
+      return true;
+    });
+  }
+
+  function resyncSheet() { load({ silent: true }).catch(function () {}); }
+
   function removeItem(it) {
     if (state.demo) {
       state.items = state.items.filter(function (x) { return x.id !== it.id; });
@@ -1161,18 +1352,25 @@
       toast('데모에서 지웠어요');
       return;
     }
-    state.deletedIds[it.id] = 1;
-    if (it._fbKey) {
-      delete state.rtMap[it._fbKey];
-      rtDelete(it._fbKey);
-    }
-    state.sheetItems = state.sheetItems.filter(function (x) { return x.id !== it.id; });
+    if (!it || !it.id) return;
+    var job = deleteTargets(it);
+    /* 화면에서 먼저 지우고, 지운 id 를 기기에 남깁니다 — 폴링·실시간·새로고침 어느 쪽으로
+       목록이 다시 들어와도 되살아나지 않습니다. */
+    job.ids.forEach(markDeleted);
+    job.ids.forEach(function (id) { delPending[id] = 1; });
+    job.rt.forEach(function (x) { markDeleted(x.id); });
+    job.rt.forEach(function (x) {
+      delete state.rtMap[x.key];
+      if (x.id && state.rtMap[x.id]) delete state.rtMap[x.id];
+    });
+    state.sheetItems = (state.sheetItems || []).filter(function (x) {
+      return !(x && job.ids.indexOf(String(x.id)) >= 0);
+    });
     mergeItems();
     paint();
+    try { lsSet(LS.cache, JSON.stringify({ at: Date.now(), items: state.items })); } catch (e) {}
     toast('지웠어요');
-    if (!/^rt_/.test(String(it.id))) {
-      post({ action: 'deleteDrop', id: it.id }, 30000).catch(function () {});
-    }
+    queueDelete(job);
   }
 
   /* ---------------------------------------------------------------- 보내기 */
@@ -1530,7 +1728,11 @@
     if (cached) {
       try {
         var c = JSON.parse(cached);
-        if (c && c.items && Date.now() - (c.at || 0) < 86400000) { state.items = c.items; paint(); }
+        if (c && c.items && Date.now() - (c.at || 0) < 86400000) {
+          /* 기기에 남긴 「지움」 기록에 있는 항목은 캐시에 남아 있어도 보여 주지 않습니다. */
+          state.items = c.items.filter(function (x) { return x && x.id && !state.deletedIds[x.id]; });
+          paint();
+        }
       } catch (e) {}
     }
     paint();
@@ -1587,6 +1789,7 @@
     state.rt = rtHash || lsGet(LS.rt);
     if (state.rt && !demo) rtConnect();
 
+    loadTombstones();
     try { state.seen = JSON.parse(lsGet(LS.seen) || '{}') || {}; } catch (e) { state.seen = {}; }
     state.auto = lsGet(LS.auto) !== '0';
     $('#autoChk').checked = state.auto;
@@ -1773,6 +1976,13 @@
 
   document.addEventListener('DOMContentLoaded', boot);
   if (document.readyState !== 'loading') boot();
+
+  /* 창을 닫거나 다른 곳으로 옴기는 순간 — 아직 확인 못 받은 지우기를 한 번 더 보냅니다.
+     (pagehide 뿐 아니라 탭을 가리는 순간에도 — 앱을 띄워 둔 채로 닫히는 경우가 많아서) */
+  window.addEventListener('pagehide', flushDeleteBeacons);
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) flushDeleteBeacons();
+  });
 })();
 </script>
 </body>
