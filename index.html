@@ -1288,6 +1288,7 @@
 
   function runDelete(job) {
     var fails = [];
+    var removed = { n: 0 };
     var chain = Promise.resolve();
     (job.rt || []).forEach(function (x) {
       chain = chain.then(function () {
@@ -1298,28 +1299,28 @@
       });
     });
     (job.ids || []).forEach(function (id) {
-      chain = chain.then(function () { return deleteSheetId(id, fails); });
+      chain = chain.then(function () { return deleteSheetId(id, fails, removed); });
     });
-    /* 화면에 있던 실시간(rt_) 항목은 시트에 같은 글이 한 번 더 저장돼 있을 수 있는데,
-       그 id(전송 cid)를 아직 모를 수 있습니다. 그때는 목록을 새로 받아 같은 글을 찾아 지웁니다. */
-    if (!(job.ids || []).length && job.src) {
-      chain = chain.then(function () {
-        return resolveSheetIds(job).then(function (found) {
-          found.forEach(function (id) { delPending[id] = 1; markDeleted(id); });
-          return found.reduce(function (p, id) {
-            return p.then(function () { return deleteSheetId(id, fails); });
-          }, Promise.resolve());
-        });
+    /* 실제로 지워진 것이 하나도 없을 때 — 서버가 다른 id 로 저장해 두었을 수 있습니다
+       (전송 id(cid)를 지키지 않는 예전 버전). 목록을 새로 받아 같은 글을 찾아 지웁니다. */
+    chain = chain.then(function () {
+      if (!job.src || removed.n > 0) return;
+      return resolveSheetIds(job).then(function (found) {
+        found.forEach(function (id) { delPending[id] = 1; markDeleted(id); });
+        return found.reduce(function (p, id) {
+          return p.then(function () { return deleteSheetId(id, fails, removed); });
+        }, Promise.resolve());
       });
-    }
+    });
     return chain.then(function () { return fails; }).catch(function () { return fails; });
   }
 
-  /** 시트에서 한 건 지우고, 실패는 모아 둡니다 */
-  function deleteSheetId(id, fails) {
-    return deleteDropOnServer(id).then(function () {
+  /** 시트에서 한 건 지우고, 실패와 실제로 지운 개수를 모아 둡니다. */
+  function deleteSheetId(id, fails, removed) {
+    return deleteDropOnServer(id).then(function (n) {
       delete delPending[id];
       markGone(id);
+      if (removed && n > 0) removed.n += n;
     }, function (err) {
       fails.push({ id: id, err: err });
     });
@@ -1353,7 +1354,9 @@
       .then(function (d) {
         if (!d || d.ok === false) throw new Error((d && d.error) || '지우지 못했습니다.');
         applySheetList(d);
-        return true;
+        /* affected.removed — 서버가 실제로 지운 줄 수(없으면 0) */
+        var n = d.affected && typeof d.affected.removed === 'number' ? d.affected.removed : 0;
+        return n;
       })
       .catch(function (first) {
         /* JSONP 가 막힌 환경(스크립트 차단·확장 프로그램)은 숨은 폼 POST 로 한 번 더 시도합니다.
@@ -1383,7 +1386,7 @@
       var still = items.some(function (x) { return x && String(x.id) === String(id); });
       /* 목록은 200건까지만 보여 주므로, 목록에 없으면 지워진 것으로 봅니다. */
       if (still) throw new Error('시트에 아직 남아 있습니다.');
-      return true;
+      return 1;   /* 목록에서 사라진 것을 확인함 */
     });
   }
 
